@@ -33,7 +33,10 @@
 - Add and apply redactions that permanently remove underlying content.
 - Add editable stamps, watermarks, page numbers, headers, footers, and dates.
 - Support selecting, moving, resizing, and rotating editor objects using handles.
+- Support inline editing of detected PDF text blocks with multiline text, typography controls, and a contextual formatting toolbar.
 - Keep PDF text selectable and editable on the document canvas where supported.
+- Preserve native page content, page properties, and interactive form fields through PDF exports; add a searchable OCR text layer to scanned pages.
+- Do not rasterize pages to meet compression targets. Report when a target cannot be reached without loss of PDF content or features.
 - Provide undo and redo behavior.
 
 ## Stamp behavior

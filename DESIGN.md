@@ -20,7 +20,7 @@ Page-level operations modify the document structure: merge, split, rotate, dupli
 
 ### Edit
 
-The editor combines a rendered PDF canvas with annotation tools and selection handles. A change remains local until it is saved.
+The editor renders the original PDF page for display and places a transparent, selectable PDF.js text layer over it by default. The Edit text tool groups nearby PDF text runs into editable blocks, opens a fitted multiline editor on click, and commits replacements as native text over a whiteout of the original text. Committed text boxes remain selectable, movable, resizable, and formatted through an on-canvas toolbar. Annotation tools temporarily yield text-layer pointer events so existing edit interactions continue to work. On save, PDF Studio keeps the source PDF page as the background and writes text and stamps as native PDF text content above vector shapes and image annotations. Every PDF download receives an invisible native OCR layer on image-only pages. Full-document exports retain the source page tree and metadata, form downloads retain interactive fields, and compression does not rasterize pages. Pages with redactions are rasterized to remove covered source content; PDF Studio adds an OCR layer from the redacted rendering so covered source text is not restored.
 
 ### Convert and finish
 
