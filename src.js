@@ -89,9 +89,11 @@ app.innerHTML = `
       <aside class="editor-tools">
         <strong>Edit tools</strong>
         <button id="selectTool" class="active">Select</button>
+        <hr style="border:none;border-top:1px solid #e2e8f0;margin:2px 0">
         <button data-edit-tool="text">Edit text</button><button data-edit-tool="image">Add image</button><button data-edit-tool="highlight">Highlight</button>
         <button data-edit-tool="draw">Draw</button><button data-edit-tool="shape">Shape</button><button data-edit-tool="whiteout">Whiteout</button><button data-edit-tool="redact">Redact</button>
         <button data-edit-tool="sign">Sign</button>
+        <hr style="border:none;border-top:1px solid #e2e8f0;margin:2px 0">
         <button id="openStampMenu" class="stamp-button">Stamp</button>
         <label class="tool-option">Shape<select id="shapeType"><option value="rectangle">Rectangle</option><option value="ellipse">Ellipse</option><option value="line">Line</option><option value="triangle">Triangle</option><option value="arrow">Arrow</option><option value="freehand">Freehand</option></select></label>
         <label class="tool-option" data-text-toolbar="true">Text size<input id="textSize" type="number" min="6" max="72" value="18"></label>
@@ -2348,10 +2350,26 @@ editorOverlay.addEventListener('pointerdown', async event => {
     return;
   }
   if (editorTool === 'sign') {
-    state.pendingEditPoint = point;
-    if (state.signatureDataUrl) editorAnnotations.push({ type: 'image', x: point.x, y: point.y, width: 180, height: 70, dataUrl: state.signatureDataUrl });
-    else document.querySelector('#signDialog').showModal();
+    if (!state.signatureDataUrl) {
+      document.querySelector('#signDialog').showModal();
+      return;
+    }
+    pushHistory();
+    editorAnnotations.push({
+      type: 'image',
+      id: crypto.randomUUID(),
+      x: point.x - 90,
+      y: point.y - 35,
+      width: 180,
+      height: 70,
+      dataUrl: state.signatureDataUrl,
+      color: '#000000'
+    });
+    editorTool = null;
+    document.querySelector('#selectTool').classList.add('active');
+    document.querySelectorAll('[data-edit-tool]').forEach(b => b.classList.remove('active'));
     redrawOverlay();
+    showToast('Signature placed');
     return;
   }
   pushHistory();
@@ -2489,21 +2507,30 @@ editorOverlay.addEventListener('pointerup', event => {
 });
 
 document.querySelectorAll('[data-edit-tool]').forEach(button => button.addEventListener('click', () => {
-  setEditorTextLayerEnabled(false);
   editorTool = button.dataset.editTool;
-  if (editorTool === 'image') document.querySelector('#editorImage').click();
-  if (editorTool === 'sign') document.querySelector('#signDialog').showModal();
-  if (editorTool === 'text' && (selectedAnnotation?.type === 'text' || selectedTextBlock)) {
-    const annotation = selectedAnnotation?.type === 'text' ? selectedAnnotation : null;
-    const bounds = annotation ? annotationBounds(annotation) : selectedTextBlock;
-    pushHistory();
-    beginInlineText(
-      { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 },
-      annotation ? null : selectedTextBlock,
-      annotation
-    );
+  if (editorTool === 'image') {
+    document.querySelector('#editorImage').click();
+  } else if (editorTool === 'sign') {
+    // Clear any existing signature so user always goes through dialog when clicking button
+    state.signatureDataUrl = null;
+    document.querySelector('#signDialog').showModal();
+  } else if (editorTool === 'text') {
+    // Keep text layer enabled so the user can see hoverable text blocks before clicking
+    setEditorTextLayerEnabled(true);
+    if (selectedAnnotation?.type === 'text' || selectedTextBlock) {
+      const annotation = selectedAnnotation?.type === 'text' ? selectedAnnotation : null;
+      const bounds = annotation ? annotationBounds(annotation) : selectedTextBlock;
+      pushHistory();
+      beginInlineText(
+        { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 },
+        annotation ? null : selectedTextBlock,
+        annotation
+      );
+    }
+    showToast('Click text to edit it inline. Click outside to finish; double-click text to edit it again.');
+  } else {
+    setEditorTextLayerEnabled(false);
   }
-  if (editorTool === 'text') showToast('Click text to edit it inline. Click outside to finish; double-click text to edit it again.');
   document.querySelector('#selectTool').classList.remove('active');
   document.querySelectorAll('[data-edit-tool]').forEach(item => item.classList.toggle('active', item === button));
 }));
@@ -2637,9 +2664,47 @@ function wrapPdfTextLines(text, font, size, maxWidth, spacing) {
 document.querySelector('#editorImage').addEventListener('change', async event => {
   const file = event.target.files[0];
   if (!file) return;
-  const point = state.pendingEditPoint || { x: 30, y: 30 };
-  editorAnnotations.push({ type: editorTool === 'sign' ? 'image' : 'image', x: point.x, y: point.y, width: 150, height: 75, dataUrl: await fileToDataUrl(file), color: '#000000' });
-  event.target.value = ''; redrawOverlay();
+  pushHistory();
+  const dataUrl = await fileToDataUrl(file);
+  const img = new Image();
+  img.onload = () => {
+    const vw = editorViewport?.width || 400;
+    const vh = editorViewport?.height || 500;
+    const maxDim = Math.min(vw * 0.6, vh * 0.6, 400);
+    const ratio = Math.min(1, maxDim / Math.max(img.naturalWidth || 150, img.naturalHeight || 75));
+    const w = Math.round((img.naturalWidth || 150) * ratio);
+    const h = Math.round((img.naturalHeight || 75) * ratio);
+    const cx = vw / 2 - w / 2;
+    const cy = vh / 2 - h / 2;
+    editorAnnotations.push({
+      type: 'image',
+      id: crypto.randomUUID(),
+      x: cx,
+      y: cy,
+      width: w,
+      height: h,
+      dataUrl,
+      color: '#000000'
+    });
+    redrawOverlay();
+    showToast('Image added — drag to reposition');
+  };
+  img.onerror = () => {
+    // Fallback: place at center with default size
+    editorAnnotations.push({
+      type: 'image',
+      id: crypto.randomUUID(),
+      x: 30, y: 30, width: 150, height: 75,
+      dataUrl, color: '#000000'
+    });
+    redrawOverlay();
+    showToast('Image added');
+  };
+  img.src = dataUrl;
+  event.target.value = '';
+  editorTool = null;
+  document.querySelector('#selectTool').classList.add('active');
+  document.querySelectorAll('[data-edit-tool]').forEach(b => b.classList.remove('active'));
 });
 
 function fileToDataUrl(file) { return new Promise(resolve => { const reader = new FileReader(); reader.onload = () => resolve(reader.result); reader.readAsDataURL(file); }); }
@@ -2654,14 +2719,40 @@ signatureCanvas.addEventListener('pointerup', () => { signatureDrawing = false; 
 function signaturePoint(event) { const rect = signatureCanvas.getBoundingClientRect(); return { x: (event.clientX - rect.left) * signatureCanvas.width / rect.width, y: (event.clientY - rect.top) * signatureCanvas.height / rect.height }; }
 document.querySelector('#clearSignature').addEventListener('click', () => signatureContext.clearRect(0, 0, signatureCanvas.width, signatureCanvas.height));
 document.querySelector('#cancelSignature').addEventListener('click', () => document.querySelector('#signDialog').close());
-document.querySelector('#uploadSignatureTab').addEventListener('click', () => document.querySelector('#signatureImage').click());
-document.querySelector('#drawSignatureTab').addEventListener('click', () => signatureCanvas.hidden = false);
+// Reset sign dialog to Draw tab each time it opens
+document.querySelector('#signDialog').addEventListener('show', () => {
+  signatureCanvas.hidden = false;
+  document.querySelector('#drawSignatureTab').classList.add('active');
+  document.querySelector('#uploadSignatureTab').classList.remove('active');
+});
+document.querySelector('#uploadSignatureTab').addEventListener('click', () => {
+  signatureCanvas.hidden = true;
+  document.querySelector('#drawSignatureTab').classList.remove('active');
+  document.querySelector('#uploadSignatureTab').classList.add('active');
+  document.querySelector('#signatureImage').click();
+});
+document.querySelector('#drawSignatureTab').addEventListener('click', () => {
+  signatureCanvas.hidden = false;
+  document.querySelector('#drawSignatureTab').classList.add('active');
+  document.querySelector('#uploadSignatureTab').classList.remove('active');
+});
 document.querySelector('#signatureImage').addEventListener('change', async event => {
   const file = event.target.files[0]; if (!file) return;
-  state.signatureDataUrl = await fileToDataUrl(file); document.querySelector('#signDialog').close(); showToast('Signature ready. Click the page to place it.');
+  state.signatureDataUrl = await fileToDataUrl(file);
+  event.target.value = '';
+  document.querySelector('#signDialog').close();
+  editorTool = 'sign';
+  document.querySelector('#selectTool').classList.remove('active');
+  document.querySelectorAll('[data-edit-tool]').forEach(b => b.classList.toggle('active', b.dataset.editTool === 'sign'));
+  showToast('Signature ready — click anywhere on the page to place it');
 });
 document.querySelector('#useSignature').addEventListener('click', () => {
-  state.signatureDataUrl = signatureCanvas.toDataURL('image/png'); document.querySelector('#signDialog').close(); showToast('Signature ready. Click the page to place it.');
+  state.signatureDataUrl = signatureCanvas.toDataURL('image/png');
+  document.querySelector('#signDialog').close();
+  editorTool = 'sign';
+  document.querySelector('#selectTool').classList.remove('active');
+  document.querySelectorAll('[data-edit-tool]').forEach(b => b.classList.toggle('active', b.dataset.editTool === 'sign'));
+  showToast('Signature ready — click anywhere on the page to place it');
 });
 
 function undoEditorChange() {
