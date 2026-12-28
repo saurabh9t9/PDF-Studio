@@ -25,18 +25,25 @@ import {
   animateDialogOpen,
   animatePanelHide,
   animatePanelShow,
+  animateThemeTransition,
   animateToast,
   animateWidth,
+  resetMotionElement,
   revealElement,
   staggerChildren
 } from './src/editor/motion.js';
 import {
   changedDocumentSources,
   clearWorkspaceSnapshot,
+  loadWorkEntry,
   loadWorkspaceSnapshot,
   saveDocumentSources,
+  saveWorkEntry,
   saveWorkspaceSnapshot
 } from './src/persistence/workspacePersistence.js';
+import { initWorkbench } from './src/workbench/workbench.js';
+import { toolIcon } from './src/tools/icons.js';
+import { createHistoryStack } from './src/tools/undoHistory.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorker;
 
@@ -50,9 +57,9 @@ const state = {
 };
 
 const prefs = {
-  mode: 'organize',        // 'organize' | 'edit'
+  mode: 'organize',        // 'organize' | 'edit' | 'pipeline'
   scrollMode: 'continuous', // 'continuous' | 'single'
-  leftTab: 'pages',        // 'pages' | 'search' | 'layers'
+  leftTab: 'files',        // 'files' | 'tools' | 'pages' | 'search' | 'layers'
   leftOpen: window.innerWidth > 820,
   rightOpen: window.innerWidth > 1120,
   showRulers: false,
@@ -72,6 +79,7 @@ const docRedoStack = new Map();    // sourceId -> Uint8Array[]
 const pageEditHistoryKind = new Map(); // pageId -> ('overlay' | 'native')[]
 const pageEditRedoKind = new Map();    // pageId -> ('overlay' | 'native')[]
 const pageMetrics = new Map();     // pageId -> { viewport, baseScale, renderScale, textRects, textBlocks, nativeModel, textContent, rendered }
+const organizeHistory = createHistoryStack({ maxDepth: 40 });
 let activeNativeEdit = null;       // { pageId, sourceId, paragraph, originalText, ... }
 
 let activePageId = null;
@@ -111,6 +119,7 @@ let workspaceRevision = 0;
 let workspaceDirty = false;
 let restoringWorkspace = false;
 let workspaceRestorePromise = Promise.resolve();
+let activeWorkId = null;
 
 let importQueue = [];
 let importTask = Promise.resolve();
@@ -123,6 +132,8 @@ let pageObserver = null;
 let activeObserver = null;
 let presentationIndex = 0;
 let resizeRaf = 0;
+let workbench = null;
+let preferredDocumentId = null;
 
 // ==================== Shell Markup ====================
 const app = document.querySelector('#app');
@@ -138,52 +149,128 @@ app.innerHTML = `
         <div class="mode-switch hidden" id="modeSwitch" role="tablist" aria-label="Workspace mode">
           <button type="button" id="modeOrganize" role="tab" aria-selected="true" class="active">Organize</button>
           <button type="button" id="modeEdit" role="tab" aria-selected="false">Edit</button>
+          <button type="button" id="modePipeline" role="tab" aria-selected="false">Pipeline</button>
         </div>
       </div>
 
       <div class="topbar-actions">
-        <button type="button" class="btn btn-ghost hide-mobile" id="shortcutsBtn" title="Keyboard shortcuts">Shortcuts</button>
-        <button type="button" class="btn btn-secondary hidden" id="topbarAddFiles">Add files</button>
-        <button type="button" class="btn btn-primary hidden" id="downloadPdf">Download</button>
+        <a href="/" class="btn btn-ghost btn-sm topbar-home-btn" id="homeNavBtn" title="Go to home screen" aria-label="Home">
+          ${toolIcon('home', 16)}
+          <span class="hide-mobile hide-landscape-sm">Home</span>
+        </a>
+        <button type="button" class="btn btn-ghost btn-sm topbar-info-btn" id="appInfoBtn" title="About PDF Studio" aria-label="App info">
+          ${toolIcon('info', 16)}
+          <span class="hide-mobile hide-landscape-sm">Info</span>
+        </button>
+        <button type="button" class="btn btn-ghost btn-sm topbar-theme-btn" id="themeToggleBtn" title="Switch to night mode" aria-label="Switch to night mode" aria-pressed="false">
+          <span class="theme-icon-stack" aria-hidden="true">
+            <span class="theme-icon theme-icon-moon">${toolIcon('moon', 16)}</span>
+            <span class="theme-icon theme-icon-sun">${toolIcon('sun', 16)}</span>
+          </span>
+          <span class="theme-label hide-mobile hide-landscape-sm">Night</span>
+        </button>
+        <button type="button" class="btn btn-ghost btn-sm hide-mobile hide-landscape-sm" id="shortcutsBtn" title="Keyboard shortcuts">Shortcuts</button>
+        <button type="button" class="btn btn-secondary btn-sm hidden" id="saveWorkBtn" title="Save current work to Works">
+          ${toolIcon('save', 15)}
+          <span class="hide-mobile hide-landscape-sm">Save</span>
+        </button>
+        <button type="button" class="btn btn-secondary btn-sm hidden" id="topbarAddFiles">Add</button>
+        <button type="button" class="btn btn-primary btn-sm hidden" id="downloadPdf">Download</button>
       </div>
     </header>
 
     <main class="hero-wrap" id="heroWrap">
       <input id="fileInput" type="file" accept="application/pdf,.pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,.docx,image/png,image/jpeg,image/webp" multiple hidden>
-      <section class="hero" id="hero">
-        <div class="upload-icon">PDF</div>
-        <h1>Organize, edit, and finish every PDF locally</h1>
-        <p>Your documents stay right on this device. Merge, annotate, edit text, fill forms, search, and convert files with zero uploads or accounts.</p>
-        <div class="hero-cta-row">
-          <button type="button" class="btn btn-primary" id="chooseFiles">Choose files</button>
+      <section class="hero hero-banner" id="hero">
+        <div class="hero-banner-copy">
+          <h1>Organize, edit, and finish every PDF locally</h1>
+          <p>Your files stay completely on your device · Zero uploads · Fast &amp; private</p>
         </div>
-        <small>Drop PDF, DOCX, PNG, JPG, or WebP files anywhere in this area</small>
+        <div class="hero-banner-cta">
+          <button type="button" class="btn btn-primary" id="chooseFiles">
+            ${toolIcon('upload', 16)}
+            <span>Choose files</span>
+          </button>
+          <small>or drop files here<br>(PDF, DOCX, PNG, JPG, WebP)</small>
+        </div>
       </section>
-      <section class="hero-capabilities" aria-label="Included tools">
-        <div class="hero-cap">
-          <strong>Organize & convert</strong>
-          <span>Reorder, rotate, duplicate, crop, merge, split, extract, and convert DOCX or images in your browser.</span>
-        </div>
-        <div class="hero-cap">
-          <strong>Edit & annotate</strong>
-          <span>Continuous multi-page view with inline text editing, live images, signatures, shapes, highlights, stamps, and redaction.</span>
-        </div>
-        <div class="hero-cap">
-          <strong>Forms, search & OCR</strong>
-          <span>Fill text, checkbox, radio, and dropdown fields, search across pages, save presenter notes, and run OCR only when needed.</span>
+
+      <section class="hero-catalog" id="heroToolCatalog" aria-label="Local PDF tools">
+        <aside class="catalog-sidebar" id="heroCatalogSidebar" aria-label="Categories sidebar"></aside>
+        <div class="catalog-main">
+          <section class="hero-works-bar hidden" id="heroWorksBar" aria-label="Works and drafts"></section>
+          <div class="catalog-search-bar">
+            <label class="catalog-search">
+              ${toolIcon('search', 16)}
+              <input id="heroCatalogSearch" type="search" placeholder="Search tools (merge, Bates, AES, N-up, CSV...)" aria-label="Search PDF tools">
+            </label>
+            <span id="heroCatalogCount" class="catalog-count tabular"></span>
+          </div>
+          <div class="catalog-grid is-grouped" id="heroCatalogGrid"></div>
         </div>
       </section>
     </main>
 
     <div class="studio-body hidden mode-organize" id="studioBody">
+      <nav class="v2-rail" aria-label="Workbench navigation">
+        <div class="v2-rail-top">
+          <a href="/" class="rail-icon-btn" id="railHomeBtn" title="Go to home screen" aria-label="Home">
+            ${toolIcon('home', 18)}
+            <span>Home</span>
+          </a>
+          <button type="button" class="rail-icon-btn active" data-rail-tab="files" title="Files library" aria-label="Files library">
+            ${toolIcon('files', 18)}
+            <span>Files</span>
+          </button>
+          <button type="button" class="rail-icon-btn" data-rail-tab="tools" title="All tools" aria-label="All tools">
+            ${toolIcon('tools', 18)}
+            <span>Tools</span>
+          </button>
+          <button type="button" class="rail-icon-btn" data-rail-tab="pages" title="Pages" aria-label="Pages">
+            ${toolIcon('pages', 18)}
+            <span>Pages</span>
+          </button>
+          <button type="button" class="rail-icon-btn" data-rail-tab="search" title="Search document" aria-label="Search document">
+            ${toolIcon('search', 18)}
+            <span>Search</span>
+          </button>
+          <button type="button" class="rail-icon-btn" data-rail-tab="layers" title="Page layers" aria-label="Page layers">
+            ${toolIcon('layers', 18)}
+            <span>Layers</span>
+          </button>
+        </div>
+        <div class="v2-rail-bottom">
+          <button type="button" class="rail-icon-btn" id="railPipelineBtn" title="Multi-tool pipeline" aria-label="Pipeline">
+            ${toolIcon('pipeline', 18)}
+            <span>Flow</span>
+          </button>
+        </div>
+      </nav>
+
       <aside class="rail rail-left" id="leftRail" aria-label="Document navigation">
-        <div class="rail-tabs" role="tablist">
-          <button type="button" data-left-tab="pages" role="tab" class="active">Pages</button>
-          <button type="button" data-left-tab="search" role="tab">Search</button>
-          <button type="button" data-left-tab="layers" role="tab">Layers</button>
+        <div class="rail-drawer-head">
+          <strong id="leftRailTitle">Files</strong>
+          <button type="button" class="btn btn-ghost btn-icon btn-sm" id="closeLeftRailBtn" aria-label="Collapse sidebar">×</button>
         </div>
 
-        <div class="rail-scroll" id="leftTabPages">
+        <div class="rail-scroll" id="leftTabFiles">
+          <div class="files-lib-head">
+            <span id="filesLibraryCount" class="tabular">0 files</span>
+            <button type="button" class="btn btn-secondary btn-sm" id="filesAddMoreBtn">Add files</button>
+          </div>
+          <div class="files-lib-list" id="filesLibraryList"></div>
+        </div>
+
+        <div class="rail-scroll hidden" id="leftTabTools">
+          <label class="drawer-search-wrap">
+            ${toolIcon('search', 15)}
+            <input id="drawerToolSearch" type="search" placeholder="Filter tools..." aria-label="Filter tools">
+          </label>
+          <div class="rail-cat-list" id="drawerToolCats"></div>
+          <div class="drawer-tool-list" id="drawerToolList"></div>
+        </div>
+
+        <div class="rail-scroll hidden" id="leftTabPages">
           <div class="thumb-list" id="thumbList"></div>
         </div>
 
@@ -226,6 +313,11 @@ app.innerHTML = `
             </div>
             <div class="subbar-divider"></div>
             <div class="subbar-group">
+              <button type="button" class="tool-btn" id="undoOrganize" title="Undo (Ctrl+Z)" disabled>Undo</button>
+              <button type="button" class="tool-btn" id="redoOrganize" title="Redo (Ctrl+Shift+Z)" disabled>Redo</button>
+            </div>
+            <div class="subbar-divider"></div>
+            <div class="subbar-group">
               <button type="button" class="tool-btn" data-action="rotate-left">Rotate L</button>
               <button type="button" class="tool-btn" data-action="rotate-right">Rotate R</button>
               <button type="button" class="tool-btn" data-action="duplicate">Duplicate</button>
@@ -248,6 +340,8 @@ app.innerHTML = `
               <button type="button" class="tool-btn" id="editDetails">Details</button>
               <button type="button" class="tool-btn" id="removeDetails">Strip metadata</button>
               <button type="button" class="tool-btn" id="comparePdf">Compare</button>
+              <button type="button" class="tool-btn" id="orgReverseBtn">Reverse</button>
+              <button type="button" class="tool-btn" id="orgAllToolsBtn">More tools</button>
             </div>
           </div>
 
@@ -334,6 +428,9 @@ app.innerHTML = `
             </div>
           </div>
         </section>
+
+        <!-- Multi-Tool Pipeline Mode -->
+        <section class="pipeline-view hidden" id="pipelineView" aria-label="Multi-tool pipeline builder"></section>
       </div>
 
       <aside class="rail rail-right" id="rightRail" aria-label="Properties and tools">
@@ -450,11 +547,33 @@ app.innerHTML = `
     </div>
 
     <div class="drawer-backdrop hidden" id="drawerBackdrop"></div>
+
+    <nav class="mobile-bottom-nav hidden" id="mobileBottomNav" aria-label="Mobile navigation">
+      <button type="button" data-mobile-nav="files" aria-label="Files">
+        ${toolIcon('files', 19)}
+        <span>Files</span>
+      </button>
+      <button type="button" data-mobile-nav="tools" aria-label="Tools">
+        ${toolIcon('tools', 19)}
+        <span>Tools</span>
+      </button>
+      <button type="button" data-mobile-nav="pages" aria-label="Organize pages">
+        ${toolIcon('pages', 19)}
+        <span>Pages</span>
+      </button>
+      <button type="button" data-mobile-nav="edit" aria-label="Edit PDF">
+        ${toolIcon('edit', 19)}
+        <span>Edit</span>
+      </button>
+      <button type="button" data-mobile-nav="pipeline" aria-label="Pipeline">
+        ${toolIcon('pipeline', 19)}
+        <span>Flow</span>
+      </button>
+    </nav>
   </div>
 
   <!-- Hidden Inputs -->
   <input id="editorImage" type="file" accept="image/png,image/jpeg,image/webp" hidden>
-  <input id="comparePdfInput" type="file" accept="application/pdf,.pdf" hidden>
 
   <!-- Floating Progress Panels -->
   <section id="importProgress" class="import-progress hidden" aria-live="polite" aria-busy="false">
@@ -540,26 +659,6 @@ app.innerHTML = `
       <div class="dialog-actions">
         <button type="button" id="cancelDetails" class="btn btn-secondary">Cancel</button>
         <button type="button" id="applyDetails" class="btn btn-primary">Save & download</button>
-      </div>
-    </div>
-  </dialog>
-
-  <dialog id="compareDialog" class="compare-dialog">
-    <div class="dialog-panel">
-      <h3>PDF comparison</h3>
-      <p id="compareSummary" class="tabular"></p>
-      <div class="compare-columns">
-        <div>
-          <span class="compare-diff-label" id="compareLeftLabel">Current document</span>
-          <textarea id="compareOriginal" readonly></textarea>
-        </div>
-        <div>
-          <span class="compare-diff-label" id="compareRightLabel">Comparison file</span>
-          <textarea id="compareChanged" readonly></textarea>
-        </div>
-      </div>
-      <div class="dialog-actions">
-        <button type="button" id="closeCompare" class="btn btn-primary">Close</button>
       </div>
     </div>
   </dialog>
@@ -702,10 +801,13 @@ const drawerBackdrop = document.querySelector('#drawerBackdrop');
 const modeSwitch = document.querySelector('#modeSwitch');
 const modeOrganizeBtn = document.querySelector('#modeOrganize');
 const modeEditBtn = document.querySelector('#modeEdit');
+const modePipelineBtn = document.querySelector('#modePipeline');
 const topbarAddFiles = document.querySelector('#topbarAddFiles');
 const downloadPdfBtn = document.querySelector('#downloadPdf');
 const organizeView = document.querySelector('#organizeView');
 const editView = document.querySelector('#editView');
+const pipelineView = document.querySelector('#pipelineView');
+const mobileBottomNav = document.querySelector('#mobileBottomNav');
 const fileInput = document.querySelector('#fileInput');
 const pagesElement = document.querySelector('#pages');
 const thumbList = document.querySelector('#thumbList');
@@ -737,9 +839,30 @@ function escapeHtml(value) {
   })[ch]);
 }
 
-function showToast(message, duration = 2600) {
+function showToast(message, duration = 2600, action = null) {
   clearTimeout(toastHideTimer);
-  toastEl.textContent = message;
+  toastEl.textContent = '';
+  const msgSpan = document.createElement('span');
+  msgSpan.className = 'toast-msg';
+  msgSpan.textContent = message;
+  toastEl.appendChild(msgSpan);
+
+  if (action && typeof action.onClick === 'function' && action.label) {
+    const actBtn = document.createElement('button');
+    actBtn.type = 'button';
+    actBtn.className = 'toast-action';
+    actBtn.textContent = action.label;
+    actBtn.addEventListener('click', () => {
+      clearTimeout(toastHideTimer);
+      animateToast(toastEl, false);
+      action.onClick();
+    });
+    toastEl.appendChild(actBtn);
+    toastEl.classList.add('has-action');
+  } else {
+    toastEl.classList.remove('has-action');
+  }
+
   animateToast(toastEl, true);
   toastHideTimer = setTimeout(() => animateToast(toastEl, false), duration);
 }
@@ -788,8 +911,12 @@ function pdfFontKey(annotation) {
   return `${family}${style}`;
 }
 
+function sameId(a, b) {
+  return a !== null && a !== undefined && b !== null && b !== undefined && String(a) === String(b);
+}
+
 function getSource(sourceId) {
-  return state.documents.find(doc => doc.id === sourceId) || null;
+  return state.documents.find(doc => sameId(doc.id, sourceId)) || null;
 }
 
 function getPage(pageId) {
@@ -852,9 +979,50 @@ function scheduleWorkspaceSave() {
   workspaceSaveTimer = setTimeout(persistWorkspace, 300);
 }
 
+function ensureActiveWorkId() {
+  if (!activeWorkId) {
+    activeWorkId = `work-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+  }
+  return activeWorkId;
+}
+
+function deriveWorkTitle() {
+  const firstName = state.documents[0]?.name || '';
+  const cleaned = firstName.replace(/\.(pdf|docx|png|jpe?g|webp)$/i, '').trim();
+  if (!cleaned) return 'Untitled work';
+  return state.documents.length > 1 ? `${cleaned} + ${state.documents.length - 1}` : cleaned;
+}
+
+async function saveCurrentWork(statusOverride = null, showFeedback = false) {
+  if (!state.documents.length || !state.pages.length) return null;
+  const id = ensureActiveWorkId();
+  const snapshot = workspaceSnapshot();
+  const summary = await saveWorkEntry({
+    id,
+    title: deriveWorkTitle(),
+    status: statusOverride || undefined,
+    mode: prefs.mode === 'edit' ? 'edit' : 'organize',
+    pageCount: state.pages.length,
+    fileCount: state.documents.length,
+    snapshot,
+    documents: state.documents
+  });
+  await workbench?.refreshWorks?.();
+  if (showFeedback) {
+    showToast(statusOverride === 'saved' ? 'Saved to Works' : 'Draft updated in Works');
+  }
+  return summary;
+}
+
 function persistWorkspace() {
   const revision = workspaceRevision;
   const snapshot = workspaceSnapshot();
+  const shouldSyncWork = state.documents.length > 0 && state.pages.length > 0;
+  const currentDocs = shouldSyncWork ? [...state.documents] : [];
+  const workId = shouldSyncWork ? ensureActiveWorkId() : null;
+  const workTitle = shouldSyncWork ? deriveWorkTitle() : 'Untitled work';
+  const workMode = prefs.mode === 'edit' ? 'edit' : 'organize';
+
   workspaceSaveTask = workspaceSaveTask.then(async () => {
     const changedSources = changedDocumentSources(state.documents, persistedDocumentSources);
     await saveDocumentSources(changedSources);
@@ -863,6 +1031,17 @@ function persistWorkspace() {
       originalDocxBytes: doc.originalDocxBytes
     }));
     await saveWorkspaceSnapshot(snapshot);
+    if (shouldSyncWork && workId) {
+      await saveWorkEntry({
+        id: workId,
+        title: workTitle,
+        mode: workMode,
+        pageCount: snapshot.pages.length,
+        fileCount: currentDocs.length,
+        snapshot,
+        documents: currentDocs
+      });
+    }
     if (revision === workspaceRevision) workspaceDirty = false;
   }).catch(error => {
     workspaceDirty = true;
@@ -870,6 +1049,73 @@ function persistWorkspace() {
     showToast('Could not autosave this workspace. Check browser storage availability.', 5000);
   });
   return workspaceSaveTask;
+}
+
+async function resumeWorkById(workId) {
+  if (!workId) return;
+  restoringWorkspace = true;
+  try {
+    const record = await loadWorkEntry(workId);
+    if (!record?.documents?.length || !record.snapshot?.pages?.length) {
+      showToast('This saved work is empty or unavailable.');
+      return;
+    }
+    const documents = await Promise.all(record.documents.map(async source => {
+      const bytes = source.bytes instanceof Uint8Array ? source.bytes : new Uint8Array(source.bytes);
+      const originalDocxBytes = source.originalDocxBytes
+        ? source.originalDocxBytes instanceof Uint8Array ? source.originalDocxBytes : new Uint8Array(source.originalDocxBytes)
+        : undefined;
+      return {
+        ...source,
+        bytes,
+        originalDocxBytes,
+        revision: source.revision || 0,
+        pdf: await PDFDocument.load(bytes.slice())
+      };
+    }));
+    disconnectObservers();
+    await clearPdfCache();
+    const snap = record.snapshot;
+    activeWorkId = record.id;
+    state.documents = documents;
+    state.pages = snap.pages;
+    state.selected = new Set((snap.selected || []).filter(id => state.pages.some(page => page.id === id)));
+    state.fileCounter = snap.fileCounter || Math.max(0, ...documents.map(doc => Number(doc.id) || 0));
+    pageAnnotations.clear();
+    (snap.annotations || []).forEach(([pageId, annotations]) => {
+      pageAnnotations.set(pageId, annotations.map(a => ({ visible: true, ...a })));
+    });
+    pageNotes.clear();
+    (snap.notes || []).forEach(([pageId, text]) => pageNotes.set(pageId, text));
+    pageMetrics.clear();
+    pageUndo.clear();
+    pageRedo.clear();
+    if (snap.prefs) {
+      prefs.showRulers = Boolean(snap.prefs.showRulers);
+      prefs.showGuides = Boolean(snap.prefs.showGuides);
+      prefs.scrollMode = snap.prefs.scrollMode === 'single' ? 'single' : 'continuous';
+      prefs.autoOcrOnExport = Boolean(snap.prefs.autoOcrOnExport);
+    }
+    activePageId = state.pages.some(p => p.id === snap.activePageId) ? snap.activePageId : state.pages[0].id;
+    persistedDocumentSources = new Map(documents.map(doc => [doc.id, {
+      bytes: doc.bytes,
+      originalDocxBytes: doc.originalDocxBytes
+    }]));
+    await saveDocumentSources(documents);
+    await saveWorkspaceSnapshot(snap);
+    syncPrefsUI();
+    enterWorkspaceView();
+    setMode(record.mode === 'edit' ? 'edit' : 'organize', activePageId);
+    renderOrganizeGrid();
+    renderThumbRail();
+    workspaceDirty = false;
+    showToast(`Resumed "${record.title}"`);
+  } catch (error) {
+    console.error('Could not resume work.', error);
+    showToast('Could not open this saved work.', 5000);
+  } finally {
+    restoringWorkspace = false;
+  }
 }
 
 function clearPersistedWorkspace() {
@@ -953,55 +1199,204 @@ document.addEventListener('visibilitychange', () => {
   persistWorkspace();
 });
 
+// ==================== Organize Per-View Undo / Redo ====================
+function captureOrganizeSnapshot() {
+  return {
+    documents: state.documents.map(d => ({ ...d })),
+    pages: state.pages.map(p => ({ ...p, crop: p.crop ? { ...p.crop } : undefined })),
+    selected: [...state.selected],
+    activePageId,
+    preferredDocumentId,
+    fileCounter: state.fileCounter,
+    annotations: [...pageAnnotations.entries()].map(([id, list]) => [id, JSON.stringify(list)]),
+    notes: [...pageNotes.entries()]
+  };
+}
+
+function pushOrganizeUndo(label = 'Change') {
+  organizeHistory.push(captureOrganizeSnapshot(), label);
+  syncUndoRedoButtons();
+}
+
+function restoreOrganizeSnapshot(snap) {
+  if (!snap) return;
+  finishInlineText();
+  disconnectObservers();
+  state.documents = snap.documents.map(d => ({ ...d }));
+  state.pages = snap.pages.map(p => ({ ...p, crop: p.crop ? { ...p.crop } : undefined }));
+  state.selected = new Set((snap.selected || []).filter(id => state.pages.some(p => p.id === id)));
+  state.fileCounter = Math.max(state.fileCounter, snap.fileCounter || 0);
+  preferredDocumentId = snap.preferredDocumentId;
+  activePageId = snap.activePageId && state.pages.some(p => p.id === snap.activePageId)
+    ? snap.activePageId
+    : state.pages[0]?.id || null;
+
+  pageAnnotations.clear();
+  (snap.annotations || []).forEach(([id, json]) => {
+    try { pageAnnotations.set(id, JSON.parse(json)); } catch { /* ignore */ }
+  });
+  pageNotes.clear();
+  (snap.notes || []).forEach(([id, text]) => pageNotes.set(id, text));
+  pageMetrics.clear();
+
+  if (!state.pages.length) {
+    exitToHeroView();
+  } else {
+    enterWorkspaceView();
+    renderOrganizeGrid();
+    renderThumbRail();
+    if (prefs.mode === 'edit') mountEditorSheets(true);
+    if (prefs.mode === 'pipeline') workbench?.renderPipeline();
+  }
+  workbench?.refreshFiles();
+  scheduleWorkspaceSave();
+  syncUndoRedoButtons();
+}
+
+function undoOrganizeChange() {
+  const entry = organizeHistory.undo(captureOrganizeSnapshot());
+  if (!entry) {
+    showToast('Nothing to undo');
+    return false;
+  }
+  restoreOrganizeSnapshot(entry.snapshot);
+  showToast(entry.label ? `Undid: ${entry.label}` : 'Undid change');
+  return true;
+}
+
+function redoOrganizeChange() {
+  const entry = organizeHistory.redo(captureOrganizeSnapshot());
+  if (!entry) {
+    showToast('Nothing to redo');
+    return false;
+  }
+  restoreOrganizeSnapshot(entry.snapshot);
+  showToast(entry.label ? `Redid: ${entry.label}` : 'Redid change');
+  return true;
+}
+
+function syncUndoRedoButtons() {
+  const uOrg = document.querySelector('#undoOrganize');
+  const rOrg = document.querySelector('#redoOrganize');
+  if (uOrg) {
+    uOrg.disabled = !organizeHistory.canUndo();
+    uOrg.title = organizeHistory.canUndo() ? `Undo: ${organizeHistory.peekUndoLabel()} (Ctrl+Z)` : 'Nothing to undo';
+  }
+  if (rOrg) {
+    rOrg.disabled = !organizeHistory.canRedo();
+    rOrg.title = organizeHistory.canRedo() ? `Redo: ${organizeHistory.peekRedoLabel()} (Ctrl+Shift+Z)` : 'Nothing to redo';
+  }
+  const uEdit = document.querySelector('#undoEdit');
+  const rEdit = document.querySelector('#redoEdit');
+  if (uEdit && activePageId) {
+    const canUndoEdit = (pageUndo.get(activePageId)?.length || 0) > 0 ||
+      (pageEditHistoryKind.get(activePageId)?.length || 0) > 0;
+    uEdit.disabled = !canUndoEdit;
+  }
+  if (rEdit && activePageId) {
+    const canRedoEdit = (pageRedo.get(activePageId)?.length || 0) > 0 ||
+      (pageEditRedoKind.get(activePageId)?.length || 0) > 0;
+    rEdit.disabled = !canRedoEdit;
+  }
+  workbench?.syncPipelineUndoButtons?.();
+}
+
 // ==================== Workspace Layout & Mode Switching ====================
 function enterWorkspaceView() {
+  resetMotionElement(hero);
+  resetMotionElement(studioBody);
+  resetMotionElement(drawerBackdrop);
   appShell.classList.add('is-workspace');
   heroWrap.classList.add('hidden');
   studioBody.classList.remove('hidden');
   modeSwitch.classList.remove('hidden');
+  document.querySelector('#saveWorkBtn')?.classList.remove('hidden');
   topbarAddFiles.classList.remove('hidden');
   downloadPdfBtn.classList.remove('hidden');
+  mobileBottomNav?.classList.remove('hidden');
+  if (window.innerWidth <= 820 || isShortLandscape()) {
+    prefs.leftOpen = false;
+    prefs.rightOpen = false;
+  }
+  setLeftTab(prefs.leftTab || 'files', false);
   syncLayoutClasses();
-  revealElement(studioBody, { y: 10, scale: 1, duration: 0.24 });
+  syncUndoRedoButtons();
+  workbench?.refreshFiles();
+  revealElement(studioBody, { y: 10, scale: 1, duration: 0.22 });
 }
 
 function exitToHeroView() {
+  resetMotionElement(studioBody);
+  resetMotionElement(hero);
+  resetMotionElement(drawerBackdrop);
+  prefs.leftOpen = false;
+  prefs.rightOpen = false;
   appShell.classList.remove('is-workspace');
   studioBody.classList.add('hidden');
   heroWrap.classList.remove('hidden');
   modeSwitch.classList.add('hidden');
+  document.querySelector('#saveWorkBtn')?.classList.add('hidden');
   topbarAddFiles.classList.add('hidden');
   downloadPdfBtn.classList.add('hidden');
+  mobileBottomNav?.classList.add('hidden');
   drawerBackdrop.classList.add('hidden');
-  revealElement(hero, { y: 14, duration: 0.26 });
+  syncUndoRedoButtons();
+  workbench?.refreshFiles();
+  workbench?.refreshWorks?.();
+  workbench?.refreshCatalog?.();
+  revealElement(hero, { y: 10, duration: 0.22 });
+}
+
+function isShortLandscape() {
+  return window.innerHeight <= 520 && window.innerWidth > window.innerHeight;
 }
 
 function syncLayoutClasses() {
   const isEdit = prefs.mode === 'edit';
-  studioBody.classList.toggle('mode-organize', !isEdit);
+  const isPipeline = prefs.mode === 'pipeline';
+  studioBody.classList.toggle('mode-organize', prefs.mode === 'organize');
   studioBody.classList.toggle('mode-edit', isEdit);
+  studioBody.classList.toggle('mode-pipeline', isPipeline);
   studioBody.classList.toggle('left-collapsed', !prefs.leftOpen);
   studioBody.classList.toggle('right-collapsed', !prefs.rightOpen || !isEdit);
-  organizeView.classList.toggle('hidden', isEdit);
+  organizeView.classList.toggle('hidden', prefs.mode !== 'organize');
   editView.classList.toggle('hidden', !isEdit);
-  modeOrganizeBtn.classList.toggle('active', !isEdit);
-  modeOrganizeBtn.setAttribute('aria-selected', String(!isEdit));
+  pipelineView?.classList.toggle('hidden', !isPipeline);
+
+  modeOrganizeBtn.classList.toggle('active', prefs.mode === 'organize');
+  modeOrganizeBtn.setAttribute('aria-selected', String(prefs.mode === 'organize'));
   modeEditBtn.classList.toggle('active', isEdit);
   modeEditBtn.setAttribute('aria-selected', String(isEdit));
+  if (modePipelineBtn) {
+    modePipelineBtn.classList.toggle('active', isPipeline);
+    modePipelineBtn.setAttribute('aria-selected', String(isPipeline));
+  }
 
-  const mobileDrawerOpen = (window.innerWidth <= 820 && prefs.leftOpen) ||
-    (window.innerWidth <= 1120 && isEdit && prefs.rightOpen);
+  document.querySelectorAll('[data-mobile-nav]').forEach(btn => {
+    const key = btn.dataset.mobileNav;
+    const isActive = (key === 'pages' && prefs.mode === 'organize' && !prefs.leftOpen) ||
+      (key === 'edit' && isEdit) ||
+      (key === 'pipeline' && isPipeline) ||
+      ((key === 'files' || key === 'tools') && prefs.leftOpen && prefs.leftTab === key);
+    btn.classList.toggle('active', isActive);
+  });
+
+  const compactDrawer = window.innerWidth <= 820 || isShortLandscape();
+  const mobileDrawerOpen = (compactDrawer && prefs.leftOpen) ||
+    ((window.innerWidth <= 1120 || isShortLandscape()) && isEdit && prefs.rightOpen);
   drawerBackdrop.classList.toggle('hidden', !mobileDrawerOpen);
 }
 
 function setMode(nextMode, targetPageId = null) {
-  if (!state.pages.length) return;
+  if (!state.pages.length && nextMode !== 'pipeline') return;
   finishInlineText();
   prefs.mode = nextMode;
-  if (targetPageId && getPage(targetPageId)) {
-    activePageId = targetPageId;
-  } else if (!activePageId || !getPage(activePageId)) {
-    activePageId = selectedPages()[0]?.id || state.pages[0].id;
+  if (nextMode !== 'pipeline' && state.pages.length) {
+    if (targetPageId && getPage(targetPageId)) {
+      activePageId = targetPageId;
+    } else if (!activePageId || !getPage(activePageId)) {
+      activePageId = selectedPages()[0]?.id || state.pages[0].id;
+    }
   }
   syncLayoutClasses();
   if (nextMode === 'edit') {
@@ -1011,6 +1406,9 @@ function setMode(nextMode, targetPageId = null) {
     renderLayersPanel();
     updatePageLabel();
     scrollToSheet(activePageId, false);
+  } else if (nextMode === 'pipeline') {
+    revealElement(pipelineView, { y: 6, scale: 1, duration: 0.2 });
+    workbench?.renderPipeline();
   } else {
     revealElement(organizeView, { y: 6, scale: 1, duration: 0.2 });
     renderOrganizeGrid();
@@ -1018,20 +1416,35 @@ function setMode(nextMode, targetPageId = null) {
   renderThumbRail();
 }
 
-function setLeftTab(tab) {
+function setLeftTab(tab, ensureOpen = true) {
   prefs.leftTab = tab;
-  if (!prefs.leftOpen) {
+  if (ensureOpen && !prefs.leftOpen) {
     prefs.leftOpen = true;
     syncLayoutClasses();
   }
-  document.querySelectorAll('[data-left-tab]').forEach(btn => {
-    btn.classList.toggle('active', btn.dataset.leftTab === tab);
+  const titleMap = {
+    files: 'Files',
+    tools: 'Tools',
+    pages: 'Pages',
+    search: 'Search',
+    layers: 'Layers'
+  };
+  const titleEl = document.querySelector('#leftRailTitle');
+  if (titleEl) titleEl.textContent = titleMap[tab] || 'Workspace';
+
+  document.querySelectorAll('[data-rail-tab]').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.railTab === tab);
   });
-  document.querySelector('#leftTabPages').classList.toggle('hidden', tab !== 'pages');
-  document.querySelector('#leftTabSearch').classList.toggle('hidden', tab !== 'search');
-  document.querySelector('#leftTabLayers').classList.toggle('hidden', tab !== 'layers');
+  document.querySelector('#leftTabFiles')?.classList.toggle('hidden', tab !== 'files');
+  document.querySelector('#leftTabTools')?.classList.toggle('hidden', tab !== 'tools');
+  document.querySelector('#leftTabPages')?.classList.toggle('hidden', tab !== 'pages');
+  document.querySelector('#leftTabSearch')?.classList.toggle('hidden', tab !== 'search');
+  document.querySelector('#leftTabLayers')?.classList.toggle('hidden', tab !== 'layers');
+  if (tab === 'files') workbench?.refreshFiles();
+  if (tab === 'tools') workbench?.refreshTools();
   if (tab === 'layers') renderLayersPanel();
-  if (tab === 'search') document.querySelector('#searchInput').focus();
+  if (tab === 'search' && ensureOpen) document.querySelector('#searchInput')?.focus();
+  syncLayoutClasses();
 }
 
 function syncPrefsUI() {
@@ -1259,6 +1672,8 @@ async function loadFiles(files) {
   if (prefs.mode === 'edit') {
     mountEditorSheets(true);
   }
+  workbench?.refreshFiles();
+  workbench?.consumePendingTool();
   scheduleWorkspaceSave();
 }
 
@@ -1294,9 +1709,11 @@ function renderOrganizeGrid() {
     const selected = state.selected.has(page.id);
     const cropTag = page.crop ? ' · Cropped' : '';
     return `<article class="page-card${selected ? ' selected' : ''}" draggable="true" data-page-id="${page.id}" data-pos="${pos}">
-      <div class="page-card-canvas-wrap">
+      <div class="page-card-head">
         <button type="button" class="select-check" aria-label="${selected ? 'Deselect' : 'Select'} page ${pos + 1}" aria-pressed="${selected}">${selected ? '✓' : ''}</button>
         <span class="page-order tabular">${pos + 1}</span>
+      </div>
+      <div class="page-card-canvas-wrap">
         <canvas data-org-thumb="${page.id}"></canvas>
         <div class="page-card-hover-actions">
           <button type="button" data-card-action="edit" title="Edit page">Edit</button>
@@ -1463,6 +1880,7 @@ function reorderPage(fromId, toId) {
   const from = state.pages.findIndex(p => p.id === fromId);
   const to = state.pages.findIndex(p => p.id === toId);
   if (from < 0 || to < 0 || from === to) return;
+  pushOrganizeUndo('Reorder page');
   const [moved] = state.pages.splice(from, 1);
   state.pages.splice(to, 0, moved);
   renderOrganizeGrid();
@@ -1494,9 +1912,12 @@ function updateSelectionUI() {
   scheduleWorkspaceSave();
 }
 
-function deletePageIds(ids) {
-  state.pages = state.pages.filter(p => !ids.has(p.id));
-  ids.forEach(id => {
+function deletePageIds(ids, { skipUndo = false, silent = false } = {}) {
+  const idSet = ids instanceof Set ? ids : new Set(ids);
+  if (!idSet.size) return;
+  if (!skipUndo) pushOrganizeUndo(idSet.size === 1 ? 'Delete page' : `Delete ${idSet.size} pages`);
+  state.pages = state.pages.filter(p => !idSet.has(p.id));
+  idSet.forEach(id => {
     state.selected.delete(id);
     pageAnnotations.delete(id);
     pageNotes.delete(id);
@@ -1506,17 +1927,21 @@ function deletePageIds(ids) {
   });
   if (!state.pages.length) {
     activePageId = null;
-    exitToHeroView();
+    if (!silent) {
+      exitToHeroView();
+      showToast('All pages removed', 5000, { label: 'Undo', onClick: undoOrganizeChange });
+    }
     scheduleWorkspaceSave();
-    showToast('All pages removed');
     return;
   }
-  if (ids.has(activePageId)) activePageId = state.pages[0].id;
+  if (idSet.has(activePageId)) activePageId = state.pages[0].id;
   renderOrganizeGrid();
   renderThumbRail();
   if (prefs.mode === 'edit') mountEditorSheets(true);
   scheduleWorkspaceSave();
-  showToast(ids.size === 1 ? 'Page deleted' : `${ids.size} pages deleted`);
+  if (!silent) {
+    showToast(idSet.size === 1 ? 'Page deleted' : `${idSet.size} pages deleted`, 4500, { label: 'Undo', onClick: undoOrganizeChange });
+  }
 }
 
 // ==================== Continuous Multi-Page Editor ====================
@@ -2355,6 +2780,7 @@ function pushHistory(pageId = activePageId) {
   if (kinds.length > 50) kinds.shift();
   pageEditHistoryKind.set(pageId, kinds);
   pageEditRedoKind.set(pageId, []);
+  syncUndoRedoButtons();
 }
 
 async function restoreNativeBytes(pageId, targetBytes) {
@@ -2410,6 +2836,7 @@ function undoEditorChange() {
   redrawOverlay(activePageId);
   renderLayersPanel();
   scheduleWorkspaceSave();
+  syncUndoRedoButtons();
 }
 
 function redoEditorChange() {
@@ -2451,6 +2878,7 @@ function redoEditorChange() {
   redrawOverlay(activePageId);
   renderLayersPanel();
   scheduleWorkspaceSave();
+  syncUndoRedoButtons();
 }
 
 // ==================== Layers Panel ====================
@@ -4013,8 +4441,31 @@ async function openFormsDialog() {
 }
 
 // ==================== Wire Event Listeners ====================
-document.querySelector('#brandHome').addEventListener('click', () => {
-  if (state.pages.length) setMode('organize');
+function goHome(event) {
+  if (event) event.preventDefault();
+  finishInlineText();
+  if (state.documents.length && state.pages.length) {
+    saveCurrentWork().catch(() => {});
+  }
+  if (window.location.pathname !== '/' || window.location.search || window.location.hash) {
+    window.history.pushState(null, '', '/');
+  }
+  exitToHeroView();
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+document.querySelector('#brandHome').addEventListener('click', goHome);
+document.querySelector('#homeNavBtn')?.addEventListener('click', goHome);
+document.querySelector('#railHomeBtn')?.addEventListener('click', goHome);
+document.querySelector('#saveWorkBtn')?.addEventListener('click', () => {
+  saveCurrentWork('saved', true).catch(() => {
+    showToast('Could not save work to browser storage.');
+  });
+});
+window.addEventListener('popstate', () => {
+  if (window.location.pathname === '/') {
+    exitToHeroView();
+  }
 });
 modeOrganizeBtn.addEventListener('click', () => setMode('organize'));
 modeEditBtn.addEventListener('click', () => setMode('edit'));
@@ -4069,12 +4520,50 @@ document.querySelector('#closeRightRail').addEventListener('click', () => {
   syncLayoutClasses();
 });
 drawerBackdrop.addEventListener('click', () => {
-  if (window.innerWidth <= 820) prefs.leftOpen = false;
-  if (window.innerWidth <= 1120) prefs.rightOpen = false;
+  if (window.innerWidth <= 820 || isShortLandscape()) prefs.leftOpen = false;
+  if (window.innerWidth <= 1120 || isShortLandscape()) prefs.rightOpen = false;
   syncLayoutClasses();
 });
-document.querySelectorAll('[data-left-tab]').forEach(btn => {
-  btn.addEventListener('click', () => setLeftTab(btn.dataset.leftTab));
+document.querySelector('#closeLeftRailBtn')?.addEventListener('click', () => {
+  prefs.leftOpen = false;
+  syncLayoutClasses();
+});
+document.querySelectorAll('[data-rail-tab]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const tab = btn.dataset.railTab;
+    if (prefs.leftOpen && prefs.leftTab === tab) {
+      prefs.leftOpen = false;
+      syncLayoutClasses();
+    } else {
+      setLeftTab(tab);
+    }
+  });
+});
+document.querySelector('#railPipelineBtn')?.addEventListener('click', () => setMode('pipeline'));
+modePipelineBtn?.addEventListener('click', () => setMode('pipeline'));
+document.querySelector('#orgReverseBtn')?.addEventListener('click', () => workbench?.launchTool('reverse-pages'));
+document.querySelector('#orgAllToolsBtn')?.addEventListener('click', () => setLeftTab('tools'));
+document.querySelectorAll('[data-mobile-nav]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const key = btn.dataset.mobileNav;
+    if (key === 'files' || key === 'tools') {
+      if (prefs.leftOpen && prefs.leftTab === key) {
+        prefs.leftOpen = false;
+        syncLayoutClasses();
+      } else {
+        setLeftTab(key);
+      }
+    } else if (key === 'pages') {
+      prefs.leftOpen = false;
+      setMode('organize');
+    } else if (key === 'edit') {
+      prefs.leftOpen = false;
+      setMode('edit');
+    } else if (key === 'pipeline') {
+      prefs.leftOpen = false;
+      setMode('pipeline');
+    }
+  });
 });
 
 // Organize actions
@@ -4088,15 +4577,26 @@ document.querySelector('#editPageButton').addEventListener('click', () => {
   setMode('edit', target);
 });
 
-// FIXED: Clear all crash (`persistedDocumentSources`, not `persistedSourceIds`)
+document.querySelector('#undoOrganize')?.addEventListener('click', undoOrganizeChange);
+document.querySelector('#redoOrganize')?.addEventListener('click', redoOrganizeChange);
+
+// FIXED: Clear all crash (`persistedDocumentSources`, not `persistedSourceIds`) + undoable
 document.querySelector('#clearFiles').addEventListener('click', async () => {
+  if (!state.documents.length && !state.pages.length) return;
+  try {
+    await saveCurrentWork(null, false);
+  } catch {
+    // Best-effort draft save before clearing desk
+  }
+  pushOrganizeUndo('Clear workspace');
   finishInlineText();
   disconnectObservers();
+  activeWorkId = null;
   state.documents = [];
   state.pages = [];
   state.selected.clear();
-  state.fileCounter = 0;
   activePageId = null;
+  preferredDocumentId = null;
   selectedAnnotation = null;
   pageAnnotations.clear();
   pageNotes.clear();
@@ -4113,7 +4613,7 @@ document.querySelector('#clearFiles').addEventListener('click', async () => {
   clearPersistedWorkspace();
   await clearPdfCache();
   exitToHeroView();
-  showToast('Workspace cleared');
+  showToast('Draft kept in Works · Workspace cleared', 5500, { label: 'Undo', onClick: undoOrganizeChange });
 });
 
 async function runOrganizeAction(action) {
@@ -4121,6 +4621,7 @@ async function runOrganizeAction(action) {
   if (!chosen.length && action !== 'blank') return showToast('Select one or more pages first');
 
   if (action === 'rotate-left' || action === 'rotate-right') {
+    pushOrganizeUndo(action === 'rotate-right' ? 'Rotate right' : 'Rotate left');
     chosen.forEach(p => { p.rotation = (p.rotation + (action === 'rotate-right' ? 90 : 270)) % 360; });
     renderOrganizeGrid();
     renderThumbRail();
@@ -4128,6 +4629,7 @@ async function runOrganizeAction(action) {
   } else if (action === 'delete') {
     deletePageIds(new Set(chosen.map(p => p.id)));
   } else if (action === 'duplicate') {
+    pushOrganizeUndo(chosen.length === 1 ? 'Duplicate page' : `Duplicate ${chosen.length} pages`);
     const copies = chosen.map(p => ({ ...p, id: crypto.randomUUID() }));
     const insertAt = state.pages.findIndex(p => p.id === chosen[chosen.length - 1].id) + 1;
     state.pages.splice(insertAt, 0, ...copies);
@@ -4136,6 +4638,7 @@ async function runOrganizeAction(action) {
     scheduleWorkspaceSave();
     showToast(copies.length === 1 ? 'Page duplicated' : `${copies.length} pages duplicated`);
   } else if (action === 'blank') {
+    pushOrganizeUndo('Insert blank page');
     const blankDoc = await PDFDocument.create();
     blankDoc.addPage([595.28, 841.89]);
     const bytes = new Uint8Array(await blankDoc.save());
@@ -4147,6 +4650,7 @@ async function runOrganizeAction(action) {
     renderOrganizeGrid();
     renderThumbRail();
     scheduleWorkspaceSave();
+    workbench?.refreshFiles();
     showToast('Blank page inserted');
   } else if (action === 'merge') {
     const out = await newPdfFromPages(chosen);
@@ -4240,6 +4744,7 @@ const readCrop = () => {
 document.querySelector('#applyCropWorkspace').addEventListener('click', () => {
   const crop = readCrop();
   if (!crop) return;
+  pushOrganizeUndo('Crop pages');
   selectedPages().forEach(p => { p.crop = crop; });
   document.querySelector('#cropDialog').close();
   renderOrganizeGrid();
@@ -4339,46 +4844,10 @@ document.querySelector('#removeDetails').addEventListener('click', async () => {
   await downloadPdf(out, source.name.replace(/\.pdf$/i, '') + '-clean.pdf', false);
 });
 
-// Compare dialog
-const openCompare = () => document.querySelector('#comparePdfInput').click();
+// Compare opens the unified Visual PDF compare (side by side, diff overlay, and text diff)
+const openCompare = () => workbench?.launchTool('visual-compare');
 document.querySelector('#comparePdf').addEventListener('click', openCompare);
 document.querySelector('#inspectorCompare').addEventListener('click', openCompare);
-document.querySelector('#comparePdfInput').addEventListener('change', async event => {
-  const file = event.target.files[0];
-  const source = selectedSource();
-  event.target.value = '';
-  if (!file || !source) return;
-  try {
-    const firstPdf = await getCachedPdfDocument(source);
-    const secondPdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
-    const extract = async doc => {
-      const parts = [];
-      for (let i = 1; i <= doc.numPages; i++) {
-        const p = await doc.getPage(i);
-        const tc = await p.getTextContent();
-        parts.push(`--- Page ${i} ---\n${tc.items.map(it => it.str).join(' ')}`);
-      }
-      return parts.join('\n\n');
-    };
-    const [t1, t2] = await Promise.all([extract(firstPdf), extract(secondPdf)]);
-    await secondPdf.destroy();
-    const w1 = new Set(t1.split(/\s+/).filter(Boolean));
-    const w2 = new Set(t2.split(/\s+/).filter(Boolean));
-    const shared = [...w2].filter(w => w1.has(w)).length;
-    const denom = Math.max(1, new Set([...w1, ...w2]).size);
-    const similarity = Math.round(shared / denom * 100);
-    document.querySelector('#compareSummary').textContent = `${similarity}% vocabulary overlap · ${firstPdf.numPages} vs ${secondPdf.numPages} pages`;
-    document.querySelector('#compareLeftLabel').textContent = source.name;
-    document.querySelector('#compareRightLabel').textContent = file.name;
-    document.querySelector('#compareOriginal').value = t1;
-    document.querySelector('#compareChanged').value = t2;
-    openDialog(document.querySelector('#compareDialog'));
-  } catch (error) {
-    console.error(error);
-    showToast('Could not compare these PDF files.');
-  }
-});
-document.querySelector('#closeCompare').addEventListener('click', () => document.querySelector('#compareDialog').close());
 
 // Forms dialog
 document.querySelector('#fillForm').addEventListener('click', openFormsDialog);
@@ -4887,6 +5356,50 @@ document.querySelector('#searchClearBtn').addEventListener('click', () => {
 document.querySelector('#searchPrevBtn').addEventListener('click', () => jumpToSearchMatch(searchState.activeIndex - 1));
 document.querySelector('#searchNextBtn').addEventListener('click', () => jumpToSearchMatch(searchState.activeIndex + 1));
 
+// Night mode toggle
+const THEME_STORAGE_KEY = 'pdf-studio-theme';
+const themeToggleBtn = document.querySelector('#themeToggleBtn');
+
+function getActiveTheme() {
+  return document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+}
+
+function applyTheme(theme, persist = false) {
+  const isDark = theme === 'dark';
+  if (isDark) document.documentElement.setAttribute('data-theme', 'dark');
+  else document.documentElement.removeAttribute('data-theme');
+
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', isDark ? '#000000' : '#fffaf5');
+
+  if (themeToggleBtn) {
+    themeToggleBtn.setAttribute('aria-pressed', String(isDark));
+    const label = isDark ? 'Switch to day mode' : 'Switch to night mode';
+    themeToggleBtn.setAttribute('title', label);
+    themeToggleBtn.setAttribute('aria-label', label);
+    const labelEl = themeToggleBtn.querySelector('.theme-label');
+    if (labelEl) labelEl.textContent = isDark ? 'Day' : 'Night';
+  }
+
+  if (persist) {
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, isDark ? 'dark' : 'light');
+    } catch {
+      // Ignore storage quota / privacy mode errors
+    }
+  }
+}
+
+applyTheme(getActiveTheme(), false);
+themeToggleBtn?.addEventListener('click', () => {
+  const nextTheme = getActiveTheme() === 'dark' ? 'light' : 'dark';
+  animateThemeTransition({
+    originEl: themeToggleBtn,
+    nextTheme,
+    applyThemeFn: () => applyTheme(nextTheme, true)
+  });
+});
+
 // Shortcuts dialog
 document.querySelector('#shortcutsBtn').addEventListener('click', () => openDialog(document.querySelector('#shortcutsDialog')));
 document.querySelector('#closeShortcuts').addEventListener('click', () => document.querySelector('#shortcutsDialog').close());
@@ -4910,16 +5423,37 @@ document.addEventListener('keydown', event => {
     else if (event.key === 'ArrowLeft' && presentationIndex > 0) { presentationIndex--; renderPresentationSlide(); }
     return;
   }
-  if (prefs.mode !== 'edit' || isInteractiveTarget(event.target)) return;
+  if (isInteractiveTarget(event.target)) return;
+
+  // Per-view Undo / Redo (Organize, Edit, Pipeline, or Home after removing last file)
+  if ((event.ctrlKey || event.metaKey) && (event.key.toLowerCase() === 'z' || event.key.toLowerCase() === 'y')) {
+    const isRedo = event.key.toLowerCase() === 'y' || event.shiftKey;
+    const heroVisible = !heroWrap.classList.contains('hidden');
+    if (heroVisible) {
+      if (!isRedo && organizeHistory.canUndo()) {
+        event.preventDefault();
+        undoOrganizeChange();
+      } else if (isRedo && organizeHistory.canRedo()) {
+        event.preventDefault();
+        redoOrganizeChange();
+      }
+      return;
+    }
+    event.preventDefault();
+    if (prefs.mode === 'pipeline') {
+      isRedo ? workbench?.redoPipeline?.() : workbench?.undoPipeline?.();
+    } else if (prefs.mode === 'edit') {
+      isRedo ? redoEditorChange() : undoEditorChange();
+    } else {
+      isRedo ? redoOrganizeChange() : undoOrganizeChange();
+    }
+    return;
+  }
+
+  if (prefs.mode !== 'edit') return;
 
   if (event.ctrlKey || event.metaKey) {
-    if (event.key.toLowerCase() === 'z') {
-      event.preventDefault();
-      event.shiftKey ? redoEditorChange() : undoEditorChange();
-    } else if (event.key.toLowerCase() === 'y') {
-      event.preventDefault();
-      redoEditorChange();
-    } else if (event.key === '=' || event.key === '+') {
+    if (event.key === '=' || event.key === '+') {
       event.preventDefault();
       setZoom(prefs.zoom + 0.15);
     } else if (event.key === '-') {
@@ -4985,14 +5519,239 @@ editorStage.addEventListener('wheel', event => {
   setZoom(prefs.zoom * Math.exp(-event.deltaY * 0.002));
 }, { passive: false });
 
+let wasCompactViewport = window.innerWidth <= 820 || isShortLandscape();
 window.addEventListener('resize', () => {
   cancelAnimationFrame(resizeRaf);
   resizeRaf = requestAnimationFrame(() => {
+    const isCompactNow = window.innerWidth <= 820 || isShortLandscape();
+    if (isCompactNow && !wasCompactViewport) {
+      prefs.leftOpen = false;
+      prefs.rightOpen = false;
+    }
+    wasCompactViewport = isCompactNow;
     if (!studioBody.classList.contains('hidden')) syncLayoutClasses();
   });
+});
+
+// ==================== Workbench Integration ====================
+workbench = initWorkbench({
+  pdfjsLib,
+  formatFileSize,
+  triggerDownload,
+  showToast,
+  setMode,
+  setLeftTab,
+  getState: () => state,
+  getActiveWorkId: () => activeWorkId,
+  resumeWorkById,
+  onWorkDeleted: deletedId => {
+    if (activeWorkId && activeWorkId === deletedId) {
+      activeWorkId = null;
+    }
+  },
+  onLocalDataCleared: () => {
+    activeWorkId = null;
+    preferredDocumentId = null;
+    state.documents = [];
+    state.pages = [];
+    state.selected = new Set();
+    pageAnnotations.clear();
+    pageNotes.clear();
+    pageUndo.clear();
+    pageRedo.clear();
+    pageEditHistoryKind.clear();
+    pageEditRedoKind.clear();
+    pageMetrics.clear();
+    clearPdfCache();
+    activePageId = null;
+    applyTheme('light', false);
+    if (typeof goHome === 'function') goHome();
+  },
+  getActiveDocument: () => {
+    if (preferredDocumentId !== null && preferredDocumentId !== undefined) {
+      const found = state.documents.find(d => sameId(d.id, preferredDocumentId));
+      if (found) return found;
+    }
+    const active = getPage(activePageId);
+    if (active) return getSource(active.sourceId) || state.documents[0] || null;
+    return state.documents[0] || null;
+  },
+  openPipelineMode() {
+    prefs.mode = 'pipeline';
+    enterWorkspaceView();
+    revealElement(pipelineView, { y: 6, scale: 1, duration: 0.2 });
+  },
+  openFilesPicker: () => fileInput.click(),
+  closeMobileLeftDrawer: () => {
+    prefs.leftOpen = false;
+    syncLayoutClasses();
+  },
+  async getActiveWorkspaceBytes() {
+    if (!state.pages.length) return null;
+    const output = await newPdfFromPages(state.pages);
+    const bytes = await output.save({ useObjectStreams: true });
+    const baseName = (state.documents[0]?.name || 'document').replace(/\.pdf$/i, '') || 'document';
+    return { bytes: new Uint8Array(bytes), baseName };
+  },
+  async replaceWorkspaceWithPdf(bytes, name = 'document.pdf') {
+    if (state.pages.length) pushOrganizeUndo(`Replace with ${name}`);
+    const arr = bytes instanceof Uint8Array ? bytes.slice() : new Uint8Array(bytes);
+    const pdf = await PDFDocument.load(arr, { ignoreEncryption: true });
+    const newId = ++state.fileCounter;
+    const docEntry = { id: newId, name, bytes: arr, pdf, revision: 1 };
+    state.documents = [docEntry];
+    preferredDocumentId = newId;
+    state.pages = pdf.getPageIndices().map(sourceIndex => ({
+      id: crypto.randomUUID(),
+      sourceId: newId,
+      sourceIndex,
+      rotation: 0
+    }));
+    state.selected = new Set();
+    pageAnnotations.clear();
+    pageNotes.clear();
+    pageUndo.clear();
+    pageRedo.clear();
+    pageEditHistoryKind.clear();
+    pageEditRedoKind.clear();
+    pageMetrics.clear();
+    clearPdfCache();
+    activePageId = state.pages[0]?.id || null;
+    enterWorkspaceView();
+    renderOrganizeGrid();
+    renderThumbRail();
+    if (prefs.mode === 'edit') mountEditorSheets(true);
+    if (prefs.mode === 'pipeline') workbench?.renderPipeline();
+    workbench?.refreshFiles();
+    scheduleWorkspaceSave();
+    syncUndoRedoButtons();
+  },
+  async importPdfBytesAsNew(bytes, name = 'document.pdf') {
+    await workspaceRestorePromise;
+    if (state.pages.length) pushOrganizeUndo(`Import ${name}`);
+    const raw = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const pdf = await PDFDocument.load(raw.slice());
+    const sourceId = ++state.fileCounter;
+    state.documents.push({ id: sourceId, name, bytes: raw, pdf, revision: 0 });
+    const count = pdf.getPageCount();
+    let firstId = null;
+    for (let i = 0; i < count; i++) {
+      const id = crypto.randomUUID();
+      if (!firstId) firstId = id;
+      state.pages.push({ id, sourceId, sourceIndex: i, rotation: 0 });
+    }
+    if (!activePageId && firstId) activePageId = firstId;
+    if (heroWrap.classList.contains('hidden') === false) {
+      enterWorkspaceView();
+    }
+    renderOrganizeGrid();
+    renderThumbRail();
+    if (prefs.mode === 'edit') {
+      mountEditorSheets(true);
+    }
+    if (prefs.mode === 'pipeline') {
+      workbench?.renderPipeline();
+    }
+    workbench?.refreshFiles();
+    scheduleWorkspaceSave();
+    syncUndoRedoButtons();
+  },
+  reverseWorkspacePages() {
+    if (!state.pages.length) return;
+    pushOrganizeUndo(state.selected.size >= 2 ? 'Reverse selected pages' : 'Reverse all pages');
+    if (state.selected.size >= 2) {
+      const selectedIndices = [];
+      state.pages.forEach((p, idx) => {
+        if (state.selected.has(p.id)) selectedIndices.push(idx);
+      });
+      const reversed = selectedIndices.map(i => state.pages[i]).reverse();
+      selectedIndices.forEach((idx, rIdx) => { state.pages[idx] = reversed[rIdx]; });
+      showToast(`Reversed ${selectedIndices.length} selected pages.`);
+    } else {
+      state.pages.reverse();
+      showToast('Reversed all pages.');
+    }
+    renderOrganizeGrid();
+    renderThumbRail();
+    if (prefs.mode === 'edit') mountEditorSheets(true);
+    scheduleWorkspaceSave();
+  },
+  removePageIndices(indices) {
+    const toRemove = new Set(indices);
+    const ids = state.pages.filter((_, idx) => toRemove.has(idx)).map(p => p.id);
+    if (ids.length) {
+      deletePageIds(new Set(ids));
+      workbench?.refreshFiles();
+    }
+  },
+  selectDocumentById(docId) {
+    const doc = state.documents.find(d => sameId(d.id, docId));
+    if (!doc) return;
+    preferredDocumentId = doc.id;
+    const firstPage = state.pages.find(p => sameId(p.sourceId, doc.id));
+    if (firstPage) {
+      activePageId = firstPage.id;
+      state.selected = new Set([firstPage.id]);
+      updateSelectionUI();
+      if (prefs.mode === 'edit') scrollToSheet(firstPage.id, true);
+    }
+  },
+  async downloadDocumentById(docId) {
+    const doc = state.documents.find(d => sameId(d.id, docId));
+    if (!doc) return;
+    const docPages = state.pages.filter(p => sameId(p.sourceId, doc.id));
+    if (!docPages.length) {
+      triggerDownload(new Blob([doc.bytes], { type: 'application/pdf' }), doc.name);
+      return;
+    }
+    const output = await newPdfFromPages(docPages);
+    const bytes = await output.save({ useObjectStreams: true });
+    triggerDownload(new Blob([bytes], { type: 'application/pdf' }), doc.name);
+  },
+  removeDocumentById(docId) {
+    const doc = state.documents.find(d => sameId(d.id, docId));
+    if (!doc) return;
+    const removedName = doc.name || 'file';
+    pushOrganizeUndo(`Remove ${removedName}`);
+    const ids = state.pages.filter(p => sameId(p.sourceId, doc.id)).map(p => p.id);
+    if (ids.length) {
+      deletePageIds(new Set(ids), { skipUndo: true, silent: true });
+    }
+    state.documents = state.documents.filter(d => !sameId(d.id, doc.id));
+    if (sameId(preferredDocumentId, doc.id)) {
+      preferredDocumentId = state.documents[0]?.id ?? null;
+    }
+    if (!state.pages.length) {
+      activePageId = null;
+      exitToHeroView();
+    } else {
+      renderOrganizeGrid();
+      renderThumbRail();
+      if (prefs.mode === 'edit') mountEditorSheets(true);
+      if (prefs.mode === 'pipeline') workbench?.renderPipeline();
+    }
+    workbench?.refreshFiles();
+    scheduleWorkspaceSave();
+    syncUndoRedoButtons();
+    showToast(`Removed ${removedName}`, 5500, { label: 'Undo', onClick: undoOrganizeChange });
+  },
+  openExistingTool(id) {
+    if (id === 'sign') { setMode('edit'); openSignDialog(); }
+    else if (id === 'stamp') { setMode('edit'); document.querySelector('#openStampMenu')?.click(); }
+    else if (id === 'crop') { setMode('organize'); runOrganizeAction('crop'); }
+    else if (id === 'redact') { setMode('edit'); setActiveTool('redact'); showToast('Drag over sensitive content to add a redaction.'); }
+    else if (id === 'forms') openFormsDialog();
+    else if (id === 'details') openDetails();
+    else if (id === 'compress') openCompress();
+    else if (id === 'compare') openCompare();
+    else if (id === 'pdf-to-images') document.querySelector('#pdfToImages')?.click();
+    else if (id === 'pdf-to-text') document.querySelector('#pdfToText')?.click();
+  }
 });
 
 // ==================== Boot ====================
 syncPrefsUI();
 revealElement(hero, { y: 12, duration: 0.35 });
-workspaceRestorePromise = restoreWorkspace();
+workspaceRestorePromise = restoreWorkspace().then(() => {
+  workbench?.refreshFiles();
+});

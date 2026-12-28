@@ -30,7 +30,11 @@ export default [
         crypto: 'readonly',
         getComputedStyle: 'readonly',
         Uint8Array: 'readonly',
+        Uint8ClampedArray: 'readonly',
         ArrayBuffer: 'readonly',
+        File: 'readonly',
+        TextDecoder: 'readonly',
+        localStorage: 'readonly',
         Map: 'readonly',
         Set: 'readonly',
         Promise: 'readonly'
